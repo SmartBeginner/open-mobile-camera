@@ -1,0 +1,58 @@
+<Window x:Class="OMC.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OMC · Open Mobile Camera" Width="1220" Height="780" MinWidth="860" MinHeight="560" Background="#17181C" FontSize="14">
+    <Window.Resources>
+        <SolidColorBrush x:Key="Ink" Color="#F2EFE9" />
+        <SolidColorBrush x:Key="Muted" Color="#A8A49C" />
+        <SolidColorBrush x:Key="Accent" Color="#FFB454" />
+        <SolidColorBrush x:Key="Panel" Color="#202227" />
+    </Window.Resources>
+    <DockPanel>
+        <Grid DockPanel.Dock="Top" Margin="16,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" MaxWidth="420" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Celular" VerticalAlignment="Center" Foreground="{StaticResource Muted}" Margin="0,0,10,0" />
+            <ComboBox x:Name="DeviceBox" Grid.Column="1" IsEditable="True" MinHeight="34" AutomationProperties.Name="Celular ou endereço IP"
+                      ToolTip="Escolha um celular encontrado ou digite o endereço IP mostrado no app" KeyDown="DeviceBox_KeyDown" />
+            <Button x:Name="ConnectButton" Grid.Column="2" Content="Conectar" Margin="8,0" MinWidth="110" Click="Connect_Click" />
+            <TextBlock x:Name="StateText" Grid.Column="3" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Ink}" />
+        </Grid>
+
+        <Border DockPanel.Dock="Right" Width="392" Background="{StaticResource Panel}" CornerRadius="10,0,0,0">
+            <DockPanel>
+                <WrapPanel x:Name="Tabs" DockPanel.Dock="Top" Margin="12,12,12,4" />
+                <ScrollViewer x:Name="Scroller" VerticalScrollBarVisibility="Auto" Padding="0">
+                    <StackPanel x:Name="Rows" Margin="18,6,20,18" />
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+
+        <DockPanel Margin="16,0,16,12">
+            <TextBlock x:Name="StatsText" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}" FontSize="12.5" Margin="2,8,0,0" MinHeight="18" TextTrimming="CharacterEllipsis" />
+            <WrapPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+                <ToggleButton x:Name="PauseButton" Content="Pausar webcam (F7)" Margin="0,0,8,6" Checked="Pause_Changed" Unchecked="Pause_Changed" ToolTip="Quem está na chamada vê uma tela de pausa" />
+                <ToggleButton x:Name="FreezeButton" Content="Congelar (F8)" Margin="0,0,8,6" Checked="Freeze_Changed" Unchecked="Freeze_Changed" ToolTip="Mantém o último quadro na webcam" />
+                <Button Content="Foto (F9)" Margin="0,0,8,6" Click="Photo_Click" />
+                <ToggleButton x:Name="RecordButton" Content="Gravar (F10)" Margin="0,0,8,6" Checked="Record_Changed" Unchecked="Record_Changed" />
+                <TextBlock x:Name="NoteText" VerticalAlignment="Center" Foreground="{StaticResource Accent}" TextTrimming="CharacterEllipsis" />
+            </WrapPanel>
+            <Border Background="Black" CornerRadius="8" ClipToBounds="True">
+                <Grid>
+                    <Image x:Name="Preview" Stretch="Uniform" RenderOptions.BitmapScalingMode="LowQuality" MouseWheel="Preview_Wheel"
+                           MouseLeftButtonDown="Preview_Down" MouseMove="Preview_Move" MouseLeftButtonUp="Preview_Up" />
+                    <StackPanel x:Name="Help" MaxWidth="460" VerticalAlignment="Center" Margin="24">
+                        <TextBlock Text="Conecte seu celular" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="0,0,0,14" />
+                        <TextBlock TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="22">
+                            <Run Foreground="#FFB454" Text="Wi-Fi: " /><Run Text="abra o OMC no celular, na mesma rede do PC. Ele aparece na lista acima." /><LineBreak /><LineBreak />
+                            <Run Foreground="#FFB454" Text="USB: " /><Run Text="ative a depuração USB no celular e ligue o cabo. O app abre sozinho; se ainda não estiver instalado, use a aba PC." />
+                        </TextBlock>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </DockPanel>
+    </DockPanel>
+</Window>

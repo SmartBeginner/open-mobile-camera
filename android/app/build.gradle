@@ -1,0 +1,38 @@
+plugins { id "com.android.application" }
+// Chave de assinatura fora do projeto; sem ela, a versao de distribuicao sai com a chave de depuracao.
+def chave = new Properties()
+def arqChave = new File(System.getProperty("user.home"), ".android/omc-release.properties")
+if (arqChave.exists()) arqChave.withInputStream { chave.load(it) }
+
+android {
+    namespace "com.blue3dge.omc"
+    compileSdk 35
+    defaultConfig {
+        applicationId "com.blue3dge.omc"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
+    }
+    signingConfigs {
+        if (arqChave.exists()) release {
+            storeFile file(chave.storeFile)
+            storePassword chave.storePassword
+            keyAlias chave.keyAlias
+            keyPassword chave.storePassword
+        }
+    }
+    buildTypes { release { signingConfig arqChave.exists() ? signingConfigs.release : signingConfigs.debug } }
+    packaging { jniLibs { useLegacyPackaging true } }   // APK bem menor para baixar
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint { abortOnError true; disable "SetTextI18n", "HardcodedText", "GradleDependency", "AndroidGradlePluginVersion", "OldTargetApi" }
+}
+dependencies {
+    // Modelos embutidos no APK: funcionam sem internet.
+    implementation "com.google.mlkit:face-detection:16.1.7"
+    implementation "com.google.mlkit:segmentation-selfie:16.0.0-beta6"
+}

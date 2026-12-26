@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>OMC</AssemblyName>
+    <RootNamespace>OMC</RootNamespace>
+    <ApplicationIcon>omc.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>OMC - Open Mobile Camera</Product>
+    <AssemblyTitle>OMC - Open Mobile Camera</AssemblyTitle>
+    <Company>BLUE3DGE softwares</Company>
+    <Copyright>© 2026 BLUE3DGE softwares</Copyright>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <SatelliteResourceLanguages>pt-BR</SatelliteResourceLanguages>
+    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+  </ItemGroup>
+  <!-- dotnet build -p:OMCTest=true gera uma cópia isolada do OMC em uso (outra configuração e outra memória). -->
+  <PropertyGroup>
+    <NativeDir>..\native\out</NativeDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(OMCTest)' == 'true'">
+    <DefineConstants>$(DefineConstants);OMC_TEST</DefineConstants>
+    <NativeDir>..\native\out\test</NativeDir>
+    <AssemblyName>OMCTeste</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(NativeDir)\omc-*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\third_party\usbip-win2\*" Link="driver\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
