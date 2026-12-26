@@ -34,6 +34,10 @@ O driver é o [usbip-win2](https://github.com/vadimgrn/usbip-win2) 0.9.8.1 (BSD-
 
 Para ativar a depuração USB: Configurações > Sobre o telefone > toque 7 vezes em "Número da versão"; depois, Opções do desenvolvedor > Depuração USB.
 
+### PCs mais antigos
+
+O OMC decodifica o vídeo na placa de vídeo quando ela aceita. Em processadores com até 4 threads, o **Modo leve** já vem ligado: pede 720p a 30 fps ao celular e simplifica a prévia. As duas opções ficam na aba **PC**, em **Desempenho**.
+
 ## Funções
 
 | Área | Ajustes |

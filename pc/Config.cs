@@ -14,6 +14,12 @@ internal sealed class Config
     public bool AutoConnect { get; set; } = true;
     public bool Topmost { get; set; }
     public bool UsbCam { get; set; }
+    /// <summary>Decodificar o vídeo na placa de vídeo, quando ela servir.</summary>
+    public bool Gpu { get; set; } = true;
+    /// <summary>Modo leve; já vem ligado em processadores com até 4 threads.</summary>
+    public bool Light { get; set; } = Environment.ProcessorCount <= 4;
+    /// <summary>Celulares que já receberam 720p a 30 fps do modo leve; depois disso vale a escolha do usuário.</summary>
+    public List<string> LightDone { get; set; } = [];
     /// <summary>Última largura enviada pelo celular, para a webcam USB já ligar com os formatos certos.</summary>
     public int UsbWidth { get; set; } = 1920;
     public Dictionary<string, Dictionary<string, string>> Profiles { get; set; } = [];

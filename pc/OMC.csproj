@@ -10,12 +10,15 @@
     <AssemblyName>OMC</AssemblyName>
     <RootNamespace>OMC</RootNamespace>
     <ApplicationIcon>omc.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>OMC - Open Mobile Camera</Product>
     <AssemblyTitle>OMC - Open Mobile Camera</AssemblyTitle>
     <Company>BLUE3DGE softwares</Company>
     <Copyright>© 2026 BLUE3DGE softwares</Copyright>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- Partida mais rápida e menos trabalho em segundo plano. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>false</TieredPGO>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <SatelliteResourceLanguages>pt-BR</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>

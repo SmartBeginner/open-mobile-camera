@@ -6,7 +6,8 @@ internal static unsafe partial class Native
 {
     private const string Dll = "omc-media.dll";
 
-    [LibraryImport(Dll)] internal static partial IntPtr cc_dec_create(int hevc, out int hr);
+    [LibraryImport(Dll)] internal static partial IntPtr cc_dec_create(int hevc, int gpu, out int hr);
+    [LibraryImport(Dll)] internal static partial int cc_dec_gpu(IntPtr d);
     [LibraryImport(Dll)] internal static partial void cc_dec_free(IntPtr d);
     [LibraryImport(Dll)] internal static partial int cc_dec_push(IntPtr d, byte* data, int len, long pts);
     [LibraryImport(Dll)] internal static partial void cc_dec_size(IntPtr d, out int w, out int h);

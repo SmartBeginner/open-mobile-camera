@@ -3,10 +3,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "frames.h"
+#include "jpeg.h"
 #include <iphlpapi.h>
-#include <ppl.h>
-#include <wincodec.h>
-#include <wrl/client.h>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -16,7 +14,6 @@
 #include <string>
 #include <thread>
 #define API extern "C" __declspec(dllexport)
-using Microsoft::WRL::ComPtr;
 
 namespace {
 
@@ -137,73 +134,40 @@ Bytes stringDescriptor(int i) {
 
 // ---- Cores e JPEG ----
 
-BYTE clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : (BYTE)v; }
-
-// NV12 BT.709 limitado -> matriz BT.601: faixa total (JPEG) ou limitada (YUY2).
+// NV12 BT.709 limitado -> matriz BT.601: faixa total (JPEG) ou limitada (YUY2). w múltiplo de 16.
 void toBt601(BYTE* p, int w, int h, bool full) {
     const int yg = full ? 76309 : 65536, yo = full ? 0 : 16, cg = full ? 74606 : 65536;
     const int yu = full ? 7588 : 6516, yv = full ? 14633 : 12567;     // 65536 = 1.0
     const int uu = (int)((int64_t)64897 * cg >> 16), uv = (int)((int64_t)-7259 * cg >> 16);
     const int vu = (int)((int64_t)-4751 * cg >> 16), vv = (int)((int64_t)64467 * cg >> 16);
+    auto pair = [](int a, int b) { return _mm_set1_epi32((a & 0xffff) | b << 16); };
+    // Luma em 5 bits de fração, croma em 14.
+    const __m128i zero = _mm_setzero_si128(), k128 = _mm_set1_epi16(128), k16 = _mm_set1_epi16(16), gain = _mm_set1_epi16((short)(yg / 4));
+    const __m128i ky = pair(yu / 2, yv / 2), ku = pair(uu / 4, uv / 4), kv = pair(vu / 4, vv / 4);
+    const __m128i ry = _mm_set1_epi32(16384 + (yo << 15)), rc = _mm_set1_epi32(8192 + (128 << 14));
     BYTE* c = p + (size_t)w * h;
-    concurrency::parallel_for(0, h, 2, [=](int y) {
-        BYTE *a = p + (size_t)y * w, *b = a + w, *k = c + (size_t)(y / 2) * w;
-        for (int x = 0; x < w; x += 2) {
-            int u = k[x] - 128, v = k[x + 1] - 128;
-            int o = u * yu + v * yv + 32768 + (yo << 16);
-            a[x] = clip(((a[x] - 16) * yg + o) >> 16);
-            a[x + 1] = clip(((a[x + 1] - 16) * yg + o) >> 16);
-            b[x] = clip(((b[x] - 16) * yg + o) >> 16);
-            b[x + 1] = clip(((b[x + 1] - 16) * yg + o) >> 16);
-            k[x] = clip(128 + ((u * uu + v * uv + 32768) >> 16));
-            k[x + 1] = clip(128 + ((u * vu + v * vv + 32768) >> 16));
+    for (int y = 0; y < h; y += 2) {
+        BYTE *a = p + (size_t)y * w, *k = c + (size_t)(y / 2) * w;
+        for (int x = 0; x < w; x += 16) {
+            __m128i s = _mm_loadu_si128((const __m128i*)(k + x));
+            __m128i s0 = _mm_sub_epi16(_mm_unpacklo_epi8(s, zero), k128), s1 = _mm_sub_epi16(_mm_unpackhi_epi8(s, zero), k128);
+            __m128i o = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(s0, ky), ry), 10), _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(s1, ky), ry), 10));
+            __m128i o0 = _mm_unpacklo_epi16(o, o), o1 = _mm_unpackhi_epi16(o, o);
+            for (int r = 0; r < 2; r++) {
+                __m128i* q = (__m128i*)(a + (size_t)r * w + x);
+                __m128i l = _mm_loadu_si128(q);
+                __m128i l0 = _mm_mulhi_epi16(_mm_slli_epi16(_mm_sub_epi16(_mm_unpacklo_epi8(l, zero), k16), 7), gain);
+                __m128i l1 = _mm_mulhi_epi16(_mm_slli_epi16(_mm_sub_epi16(_mm_unpackhi_epi8(l, zero), k16), 7), gain);
+                _mm_storeu_si128(q, _mm_packus_epi16(_mm_srai_epi16(_mm_add_epi16(l0, o0), 5), _mm_srai_epi16(_mm_add_epi16(l1, o1), 5)));
+            }
+            auto mix = [&](__m128i m) {
+                return _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(s0, m), rc), 14), _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(s1, m), rc), 14));
+            };
+            __m128i nu = mix(ku), nv = mix(kv);
+            _mm_storeu_si128((__m128i*)(k + x), _mm_packus_epi16(_mm_unpacklo_epi16(nu, nv), _mm_unpackhi_epi16(nu, nv)));
         }
-    }, concurrency::static_partitioner());
-}
-
-class Jpeg {
-    ComPtr<IWICImagingFactory> wic_;
-public:
-    // Codifica NV12 de faixa total, sem passar por RGB. "out" já vem com o tamanho máximo.
-    HRESULT encode(BYTE* nv12, int w, int h, float quality, Bytes& out) {
-        HRESULT hr = S_OK;
-        if (!wic_ && FAILED(hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_)))) return hr;
-        ComPtr<IWICStream> st;
-        ComPtr<IWICBitmapEncoder> enc;
-        ComPtr<IWICBitmapFrameEncode> fr;
-        ComPtr<IPropertyBag2> bag;
-        ComPtr<IWICPlanarBitmapFrameEncode> pl;
-        if (FAILED(hr = wic_->CreateStream(&st))) return hr;
-        if (FAILED(hr = st->InitializeFromMemory(out.data(), (DWORD)out.size()))) return hr;
-        if (FAILED(hr = wic_->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc))) return hr;
-        if (FAILED(hr = enc->Initialize(st.Get(), WICBitmapEncoderNoCache))) return hr;
-        if (FAILED(hr = enc->CreateNewFrame(&fr, &bag))) return hr;
-        wchar_t n1[] = L"ImageQuality", n2[] = L"JpegYCrCbSubsampling";
-        PROPBAG2 opt[2] = {};
-        VARIANT val[2];
-        opt[0].pstrName = n1;
-        val[0].vt = VT_R4;
-        val[0].fltVal = quality;
-        opt[1].pstrName = n2;
-        val[1].vt = VT_UI1;
-        val[1].bVal = WICJpegYCrCbSubsampling420;
-        if (FAILED(hr = bag->Write(2, opt, val))) return hr;
-        if (FAILED(hr = fr->Initialize(bag.Get()))) return hr;
-        if (FAILED(hr = fr->SetSize(w, h))) return hr;
-        WICPixelFormatGUID px = GUID_WICPixelFormat24bppBGR;            // exigido mesmo escrevendo por planos
-        if (FAILED(hr = fr->SetPixelFormat(&px))) return hr;
-        if (FAILED(hr = fr.As(&pl))) return hr;
-        WICBitmapPlane p[2] = {
-            {GUID_WICPixelFormat8bppY, nv12, (UINT)w, (UINT)(w * h)},
-            {GUID_WICPixelFormat16bppCbCr, nv12 + (size_t)w * h, (UINT)w, (UINT)(w * h / 2)}};
-        if (FAILED(hr = pl->WritePixels(h, p, 2))) return hr;
-        if (FAILED(hr = fr->Commit()) || FAILED(hr = enc->Commit())) return hr;
-        ULARGE_INTEGER pos;
-        if (FAILED(hr = st->Seek({}, STREAM_SEEK_CUR, &pos))) return hr;
-        out.resize((size_t)pos.QuadPart);
-        return S_OK;
     }
-};
+}
 
 // Derruba a conexão na hora: no Windows, shutdown() não acorda um recv() já em espera.
 std::mutex g_sock;
@@ -428,7 +392,7 @@ class Device {
         {
             FrameSource src;
             Jpeg jpeg;
-            Bytes nv12, out;
+            Bytes nv12, out, room;
             BYTE fid = 0;
             for (;;) {
                 Setting s;
@@ -444,7 +408,7 @@ class Device {
                 double period = s.interval / 10000.0, due = now();
                 LONG last = src.seq();
                 bool fresh = false, sent = false;
-                float quality = 0.88f;
+                int quality = 85;
                 for (;;) {
                     // Acompanha o ritmo do celular até meio quadro; sem quadro novo, repete o último.
                     for (;;) {
@@ -474,14 +438,11 @@ class Device {
                         src.fill(nv12.data(), m.w, m.w, m.h);
                         toBt601(nv12.data(), m.w, m.h, s.format == 1);
                         if (s.format == 1) {
-                            HRESULT hr;
-                            for (;;) {
-                                out.resize(s.bytes());
-                                hr = jpeg.encode(nv12.data(), m.w, m.h, quality, out);
-                                if (SUCCEEDED(hr) || quality < 0.4f) break;
-                                quality -= 0.2f;      // imagem detalhada demais para o limite
+                            for (;; quality -= 15) {
+                                jpeg.encode(nv12.data(), m.w, m.h, quality, room);
+                                if (jpeg.size() <= s.bytes() || quality < 30) break;       // detalhada demais para o limite
                             }
-                            if (FAILED(hr)) { g_error = hr; Sleep(100); continue; }
+                            out.assign(room.data(), room.data() + jpeg.size());
                         } else {
                             out.resize(s.bytes());
                             BYTE* o = out.data();

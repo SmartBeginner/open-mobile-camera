@@ -7,6 +7,8 @@
 #include <mferror.h>
 #include <codecapi.h>
 #include <wmcodecdsp.h>
+#include <d3d11_4.h>
+#include <emmintrin.h>
 #include <wrl/client.h>
 #include <mutex>
 #include <vector>
@@ -22,6 +24,13 @@ static HRESULT startup() {
 
 struct Decoder {
     ComPtr<IMFTransform> mft;
+    ComPtr<ID3D11Device> dev;                       // só quando a placa de vídeo decodifica
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IMFDXGIDeviceManager> mgr;
+    ComPtr<ID3D11Texture2D> stage;                  // cópia legível pelo processador
+    bool hevc = false, gpu = false;
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    int silent = 0;                                 // quadros enviados sem resposta
     bool ownSamples = true;
     DWORD outSize = 0;
     int w = 0, h = 0, stride = 0, coded = 0, ox = 0, oy = 0;
@@ -64,7 +73,37 @@ struct Decoder {
         }
     }
 
-    HRESULT init(bool hevc) {
+    // Liga o decodificador à placa de vídeo. Se algo não servir, segue pelo processador.
+    void useGpu() {
+        gpu = false;
+        ComPtr<IMFAttributes> at;
+        UINT32 aware = 0;
+        if (FAILED(mft->GetAttributes(&at)) || FAILED(at->GetUINT32(MF_SA_D3D11_AWARE, &aware)) || !aware) return;
+        const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_3};
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, lv, _countof(lv), D3D11_SDK_VERSION, &dev, nullptr, &ctx))) return;
+        ComPtr<ID3D11VideoDevice> video;
+        ComPtr<ID3D11Multithread> mt;
+        const GUID need = hevc ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
+        BOOL ok = FALSE;
+        UINT token;
+        if (FAILED(dev.As(&video)) || FAILED(video->CheckVideoDecoderFormat(&need, DXGI_FORMAT_NV12, &ok)) || !ok) return;
+        if (FAILED(ctx.As(&mt))) return;
+        mt->SetMultithreadProtected(TRUE);
+        if (FAILED(MFCreateDXGIDeviceManager(&token, &mgr)) || FAILED(mgr->ResetDevice(dev.Get(), token))) return;
+        gpu = SUCCEEDED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)mgr.Get()));
+    }
+
+    HRESULT init(bool isHevc, bool tryGpu) {
+        hevc = isHevc;
+        HRESULT hr = create(tryGpu);
+        return FAILED(hr) && gpu ? create(false) : hr;
+    }
+
+    HRESULT create(bool tryGpu) {
+        mft.Reset();
+        stage.Reset();
+        gpu = false;
+        silent = 0;
         HRESULT hr = startup();
         if (FAILED(hr)) return hr;
         MFT_REGISTER_TYPE_INFO in = {MFMediaType_Video, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
@@ -81,6 +120,8 @@ struct Decoder {
         if (FAILED(hr)) return hr;
         ComPtr<IMFAttributes> at;
         if (SUCCEEDED(mft->GetAttributes(&at))) at->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+        if (tryGpu) useGpu();
+        if (!gpu) { mgr.Reset(); ctx.Reset(); dev.Reset(); }
         ComPtr<IMFMediaType> t;
         MFCreateMediaType(&t);
         t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -93,23 +134,67 @@ struct Decoder {
         return hr;
     }
 
+    ~Decoder() { if (timer) CloseHandle(timer); }
+
+    void pause() {                                  // meio milissegundo, quando o Windows permite
+        LARGE_INTEGER t;
+        t.QuadPart = -5000;
+        if (timer && SetWaitableTimer(timer, &t, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 20);
+        else Sleep(1);
+    }
+
+    // Copia os planos visíveis para "frame", sem folga entre linhas.
+    void take(const BYTE* p, int pitch, int rows) {
+        std::lock_guard<std::mutex> g(m);
+        frame.resize((size_t)w * h * 3 / 2);
+        for (int y = 0; y < h; y++) memcpy(&frame[(size_t)y * w], p + (size_t)(y + oy) * pitch + ox, w);
+        const BYTE* uv = p + (size_t)pitch * rows;
+        for (int y = 0; y < h / 2; y++) memcpy(&frame[(size_t)(h + y) * w], uv + (size_t)(y + oy / 2) * pitch + (ox & ~1), w);
+        fw = w;
+        fh = h;
+    }
+
     HRESULT store(IMFSample* s) {
         ComPtr<IMFMediaBuffer> b;
-        HRESULT hr = s->ConvertToContiguousBuffer(&b);
+        ComPtr<IMFDXGIBuffer> dx;
+        HRESULT hr;
+        if (gpu && SUCCEEDED(s->GetBufferByIndex(0, &b)) && SUCCEEDED(b.As(&dx))) {
+            ComPtr<ID3D11Texture2D> t;
+            UINT sub = 0;
+            if (FAILED(hr = dx->GetResource(IID_PPV_ARGS(&t))) || FAILED(hr = dx->GetSubresourceIndex(&sub))) return hr;
+            D3D11_TEXTURE2D_DESC d, k = {};
+            t->GetDesc(&d);
+            if (stage) stage->GetDesc(&k);
+            if (k.Width != d.Width || k.Height != d.Height) {
+                stage.Reset();
+                d.MipLevels = d.ArraySize = 1;
+                d.Usage = D3D11_USAGE_STAGING;
+                d.BindFlags = d.MiscFlags = 0;
+                d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(hr = dev->CreateTexture2D(&d, nullptr, &stage))) return hr;
+            }
+            if ((int)d.Width < ox + w || (int)d.Height < oy + h) return E_UNEXPECTED;
+            ctx->CopySubresourceRegion(stage.Get(), 0, 0, 0, 0, t.Get(), sub, nullptr);
+            D3D11_MAPPED_SUBRESOURCE q;
+            ctx->Flush();
+            // Espera dormindo: um Map comum deixa alguns drivers girando no processador.
+            for (int i = 0; (hr = ctx->Map(stage.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &q)) == DXGI_ERROR_WAS_STILL_DRAWING; i++) {
+                if (i > 500) return hr;
+                pause();
+            }
+            if (FAILED(hr)) return hr;
+            take((const BYTE*)q.pData, (int)q.RowPitch, (int)d.Height);
+            ctx->Unmap(stage.Get(), 0);
+            return S_OK;
+        }
+        b.Reset();
+        hr = s->ConvertToContiguousBuffer(&b);
         if (FAILED(hr)) return hr;
         BYTE* p;
         DWORD len;
         hr = b->Lock(&p, nullptr, &len);
         if (FAILED(hr)) return hr;
-        if (len >= (DWORD)(stride * coded * 3 / 2)) {
-            std::lock_guard<std::mutex> g(m);
-            frame.resize((size_t)w * h * 3 / 2);
-            for (int y = 0; y < h; y++) memcpy(&frame[(size_t)y * w], p + (size_t)(y + oy) * stride + ox, w);
-            const BYTE* uv = p + (size_t)stride * coded;
-            for (int y = 0; y < h / 2; y++) memcpy(&frame[(size_t)(h + y) * w], uv + (size_t)(y + oy / 2) * stride + (ox & ~1), w);
-            fw = w;
-            fh = h;
-        }
+        if (len >= (DWORD)(stride * coded * 3 / 2)) take(p, stride, coded);
         b->Unlock();
         return S_OK;
     }
@@ -139,11 +224,26 @@ struct Decoder {
             }
             if (FAILED(hr)) return hr;
             if (!ownSamples) s.Attach(o.pSample);
-            if (s && SUCCEEDED(store(s.Get()))) n++;
+            if (!s) continue;
+            hr = store(s.Get());
+            if (SUCCEEDED(hr)) n++;
+            else if (gpu) return hr;
         }
     }
 
+    // Se a placa de vídeo falhar ou emudecer, troca para o processador; o app então pede um quadro-chave.
     int push(const BYTE* d, int len, int64_t pts) {
+        if (!mft) return E_FAIL;
+        int n = feed(d, len, pts);
+        silent = n == 0 ? silent + 1 : 0;
+        if (gpu && (n < 0 || silent > 45)) {
+            HRESULT hr = create(false);
+            return FAILED(hr) ? hr : E_ABORT;
+        }
+        return n;
+    }
+
+    int feed(const BYTE* d, int len, int64_t pts) {
         ComPtr<IMFMediaBuffer> b;
         ComPtr<IMFSample> s;
         HRESULT hr = MFCreateMemoryBuffer(len, &b);
@@ -169,13 +269,14 @@ struct Decoder {
     }
 };
 
-API Decoder* cc_dec_create(int hevc, int* hr) {
+API Decoder* cc_dec_create(int hevc, int gpu, int* hr) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     Decoder* d = new Decoder();
-    *hr = d->init(hevc != 0);
+    *hr = d->init(hevc != 0, gpu != 0);
     if (FAILED(*hr)) { delete d; d = nullptr; }
     return d;
 }
+API int cc_dec_gpu(Decoder* d) { return d->gpu; }
 API void cc_dec_free(Decoder* d) { delete d; }
 API int cc_dec_push(Decoder* d, const BYTE* data, int len, int64_t pts) { return d->push(data, len, pts); }
 API void cc_dec_size(Decoder* d, int* w, int* h) {
@@ -190,20 +291,33 @@ static inline BYTE clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : (BYTE)v; }
 API int cc_dec_bgra(Decoder* d, BYTE* out, int stride, int ow, int oh, int step) {
     std::lock_guard<std::mutex> g(d->m);
     if (d->frame.empty() || step < 1 || ow > d->fw / step || oh > d->fh / step) return 0;
-    int w = d->fw;
-    const BYTE* base = d->frame.data();
-    const BYTE* cb = base + (size_t)w * d->fh;
+    const int w = d->fw, n = (ow + 7) & ~7;
+    const BYTE *base = d->frame.data(), *cb = base + (size_t)w * d->fh;
+    std::vector<short> line((size_t)n * 3 + (size_t)n * 2);
+    short *ly = line.data(), *lu = ly + n, *lv = lu + n;
+    BYTE* px = (BYTE*)(lv + n);
+    const __m128i ky = _mm_set1_epi16(19077), ones = _mm_set1_epi16(255), round = _mm_set1_epi16(16);     // 5 bits de fração
+    const __m128i bu = _mm_set1_epi16(17312), gu = _mm_set1_epi16(-1746), gv = _mm_set1_epi16(-4366), rv = _mm_set1_epi16(14686);
     for (int y = 0; y < oh; y++) {
         const BYTE* py = base + (size_t)(y * step) * w;
         const BYTE* pc = cb + (size_t)(y * step / 2) * w;
+        for (int x = 0, sx = 0; x < ow; x++, sx += step) {
+            ly[x] = (short)((py[sx] - 16) << 7);
+            lu[x] = (short)((pc[sx & ~1] - 128) << 8);
+            lv[x] = (short)((pc[sx | 1] - 128) << 8);
+        }
         BYTE* o = out + (size_t)y * stride;
-        for (int x = 0; x < ow; x++, o += 4) {
-            int sx = x * step, c = (py[sx] - 16) * 298 + 128, i = sx & ~1;
-            int u = pc[i] - 128, v = pc[i + 1] - 128;
-            o[0] = clip((c + 541 * u) >> 8);
-            o[1] = clip((c - 55 * u - 136 * v) >> 8);
-            o[2] = clip((c + 459 * v) >> 8);
-            o[3] = 255;
+        for (int x = 0; x < n; x += 8) {
+            __m128i c = _mm_add_epi16(_mm_mulhi_epi16(_mm_loadu_si128((__m128i*)(ly + x)), ky), round);
+            __m128i u = _mm_loadu_si128((__m128i*)(lu + x)), v = _mm_loadu_si128((__m128i*)(lv + x));
+            __m128i b = _mm_srai_epi16(_mm_adds_epi16(c, _mm_mulhi_epi16(u, bu)), 5);
+            __m128i e = _mm_srai_epi16(_mm_adds_epi16(c, _mm_add_epi16(_mm_mulhi_epi16(u, gu), _mm_mulhi_epi16(v, gv))), 5);
+            __m128i r = _mm_srai_epi16(_mm_adds_epi16(c, _mm_mulhi_epi16(v, rv)), 5);
+            __m128i be = _mm_unpacklo_epi8(_mm_packus_epi16(b, b), _mm_packus_epi16(e, e)), ra = _mm_unpacklo_epi8(_mm_packus_epi16(r, r), _mm_packus_epi16(ones, ones));
+            __m128i* q = (__m128i*)(x + 8 <= ow ? o + x * 4 : px);
+            _mm_storeu_si128(q, _mm_unpacklo_epi16(be, ra));
+            _mm_storeu_si128(q + 1, _mm_unpackhi_epi16(be, ra));
+            if (x + 8 > ow) memcpy(o + x * 4, px, (size_t)(ow - x) * 4);
         }
     }
     return 1;

@@ -1,6 +1,7 @@
 // Leitor dos quadros publicados pelo app, usado pela webcam DirectShow e pela webcam USB.
 #pragma once
 #include "shared.h"
+#include <emmintrin.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
@@ -11,7 +12,7 @@ class FrameSource {
     HANDLE map_ = nullptr;
     const BYTE* mem_ = nullptr;
     DWORD retry_ = 0;
-    std::vector<BYTE> scaled_;
+    std::vector<uint16_t> row_;
     std::vector<int> xs_, xf_;
 
     const CcHeader* open() {
@@ -35,6 +36,7 @@ class FrameSource {
         }
         xs_.resize(dw);
         xf_.resize(dw);
+        row_.assign((size_t)sw * comps + 2, 0);
         for (int x = 0; x < dw; x++) {
             int p = (int)(((2 * x + 1) * (int64_t)sw * 128) / dw) - 128;
             if (p < 0) p = 0;
@@ -49,15 +51,29 @@ class FrameSource {
             if (i >= sh - 1) { i = sh - 1; fy = 0; }
             const BYTE* a = s + i * sw * comps;
             const BYTE* b = fy ? a + sw * comps : a;
-            BYTE* o = d + y * stride;
-            for (int x = 0; x < dw; x++) {
-                int k = xs_[x], fx = xf_[x], n = fx ? k + comps : k;
-                for (int c = 0; c < comps; c++) {
-                    int t = a[k + c] * (256 - fx) + a[n + c] * fx;
-                    int u = b[k + c] * (256 - fx) + b[n + c] * fx;
-                    *o++ = (BYTE)((t * (256 - fy) + u * fy + 32768) >> 16);
-                }
+            // Mistura as duas linhas primeiro (16 amostras por vez) e só depois anda na horizontal.
+            uint16_t* m = row_.data();
+            int x = 0, len = sw * comps;
+            const __m128i z = _mm_setzero_si128(), ka = _mm_set1_epi16((short)(256 - fy)), kb = _mm_set1_epi16((short)fy);
+            for (; x + 16 <= len; x += 16) {
+                __m128i p0 = _mm_loadu_si128((const __m128i*)(a + x)), q0 = _mm_loadu_si128((const __m128i*)(b + x));
+                _mm_storeu_si128((__m128i*)(m + x), _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(p0, z), ka), _mm_mullo_epi16(_mm_unpacklo_epi8(q0, z), kb)));
+                _mm_storeu_si128((__m128i*)(m + x + 8), _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(p0, z), ka), _mm_mullo_epi16(_mm_unpackhi_epi8(q0, z), kb)));
             }
+            for (; x < len; x++) m[x] = (uint16_t)(a[x] * (256 - fy) + b[x] * fy);
+            BYTE* o = d + y * stride;
+            if (comps == 1)
+                for (x = 0; x < dw; x++) {
+                    const uint16_t* t = m + xs_[x];
+                    *o++ = (BYTE)((t[0] * (256 - xf_[x]) + t[1] * xf_[x] + 32768) >> 16);
+                }
+            else
+                for (x = 0; x < dw; x++) {
+                    const uint16_t* t = m + xs_[x];
+                    int fx = xf_[x];
+                    *o++ = (BYTE)((t[0] * (256 - fx) + t[2] * fx + 32768) >> 16);
+                    *o++ = (BYTE)((t[1] * (256 - fx) + t[3] * fx + 32768) >> 16);
+                }
         }
     }
 

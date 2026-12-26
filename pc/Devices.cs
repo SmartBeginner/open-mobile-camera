@@ -60,12 +60,37 @@ internal static class Adb
         }
     }
 
+    /// <summary>Pergunta direto ao servidor do adb, sem abrir um processo a cada busca. Null = não respondeu.</summary>
+    private static async Task<string?> Ask(string request)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(1500);
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, 5037, cts.Token);
+            NetworkStream s = tcp.GetStream();
+            await s.WriteAsync(Encoding.ASCII.GetBytes($"{request.Length:x4}{request}"), cts.Token);
+            byte[] head = new byte[8];
+            await s.ReadExactlyAsync(head, cts.Token);
+            if (Encoding.ASCII.GetString(head, 0, 4) != "OKAY") return null;
+            byte[] body = new byte[Convert.ToInt32(Encoding.ASCII.GetString(head, 4, 4), 16)];
+            await s.ReadExactlyAsync(body, cts.Token);
+            return Encoding.UTF8.GetString(body);
+        }
+        catch (Exception e) when (e is SocketException or IOException or OperationCanceledException or FormatException) { return null; }
+    }
+
     public static async Task<List<Device>> List()
     {
         var list = new List<Device>();
-        var (code, text) = await Run(8000, "devices", "-l");
-        if (code != 0) return list;
-        foreach (string line in text.Split('\n').Skip(1))
+        if (Exe == null) return list;
+        string? text = await Ask("host:devices-l");
+        if (text == null)                       // servidor parado: o adb o inicia
+        {
+            (int code, text) = await Run(8000, "devices", "-l");
+            if (code != 0) return list;
+        }
+        foreach (string line in text.Split('\n').Where(l => !l.StartsWith("List of") && !l.StartsWith('*')))
         {
             string[] p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (p.Length < 2) continue;

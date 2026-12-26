@@ -27,6 +27,9 @@ internal sealed class PhoneClient(string id) : IDisposable
     public int DecodedFrames;
     public long ReceivedBytes;
     public long LastFrameTick;
+    /// <summary>Se a placa de vídeo pode ser usada; vale a partir da próxima conexão ou troca de formato.</summary>
+    public bool UseGpu = true;
+    public bool OnGpu { get { lock (_decLock) return _dec != 0 && Native.cc_dec_gpu(_dec) != 0; } }
 
     private readonly Lock _decLock = new(), _recLock = new(), _sendLock = new();
     private CancellationTokenSource? _cts;
@@ -34,6 +37,7 @@ internal sealed class PhoneClient(string id) : IDisposable
     private IntPtr _dec, _rec;
     private bool _hevc, _recWanted, _recAudio;
     private byte[] _csd = [];
+    private bool _needKey = true;           // decodificador novo ou com erro: só recomeça em um quadro-chave
     private string _recPath = "";
     private long _recStart, _recPtsBase;
 
@@ -169,6 +173,19 @@ internal sealed class PhoneClient(string id) : IDisposable
         }
     }
 
+    /// <summary>Troca entre placa de vídeo e processador sem desconectar.</summary>
+    public void RestartDecoder()
+    {
+        lock (_decLock)
+        {
+            if (_dec == 0) return;
+            Native.cc_dec_free(_dec);
+            _dec = Native.cc_dec_create(_hevc ? 1 : 0, UseGpu ? 1 : 0, out _);
+            _needKey = true;
+        }
+        Send(new { t = "key" });
+    }
+
     private void NewDecoder(byte[] csd, bool hevc)
     {
         bool resume = _recWanted;
@@ -179,7 +196,8 @@ internal sealed class PhoneClient(string id) : IDisposable
             if (_dec != 0) Native.cc_dec_free(_dec);
             _csd = csd;
             _hevc = hevc;
-            _dec = Native.cc_dec_create(hevc ? 1 : 0, out hr);
+            _dec = Native.cc_dec_create(hevc ? 1 : 0, UseGpu ? 1 : 0, out hr);
+            _needKey = true;
         }
         if (_dec == 0)
         {
@@ -199,7 +217,9 @@ internal sealed class PhoneClient(string id) : IDisposable
         int n;
         lock (_decLock)
         {
+            if (_needKey && !key) return;
             fixed (byte* p = data) n = Native.cc_dec_push(_dec, p, len, pts * 10);
+            _needKey = n < 0;
             if (n > 0 && Output == OutputMode.Live) Native.cc_pub_decoded(_dec);
         }
         if (n < 0)

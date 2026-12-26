@@ -13,7 +13,7 @@ call :one x64 omc-vcam64 || exit /b 1
 call :one x86 omc-vcam32 || exit /b 1
 setlocal
 call "%VCV%" x64 >nul 2>&1
-set MLIBS=mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib wmcodecdspuuid.lib ole32.lib windowscodecs.lib ws2_32.lib iphlpapi.lib
+set MLIBS=mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib wmcodecdspuuid.lib ole32.lib ws2_32.lib iphlpapi.lib d3d11.lib dxguid.lib
 cl %FLAGS% /LD media.cpp usbcam.cpp /Foout\ /Fe:out\omc-media.dll /link %MLIBS% || exit /b 1
 if not exist out\test mkdir out\test
 cl %FLAGS% /DOMC_TEST /LD media.cpp usbcam.cpp /Foout\test\ /Fe:out\test\omc-media.dll /link %MLIBS% || exit /b 1

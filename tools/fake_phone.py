@@ -6,6 +6,7 @@ ap.add_argument("--size", default="1920x1080"); ap.add_argument("--fps", type=in
 ap.add_argument("--codec", default="h264"); ap.add_argument("--port", type=int, default=4848)
 ap.add_argument("--discovery", action="store_true", help="responde na rede; o firewall pode perguntar")
 ap.add_argument("--deny", action="store_true"); ap.add_argument("--drop-after", type=float, default=0)
+ap.add_argument("--video", help="mostra os primeiros segundos deste vídeo")
 ap.add_argument("--imagem", help="mostra esta imagem em vez do padrão de teste")
 A = ap.parse_args()
 R = lambda g, k, l, a, b, s, d, u="", dep="": dict(group=g, key=k, label=l, type="range", min=a, max=b, step=s, **{"def": str(d)}, unit=u, dep=dep, value=str(d))
@@ -26,7 +27,7 @@ SCHEMA = [C("Câmera", "camera", "Câmera", "0", [("0", "Traseira 26 mm · autom
   O("Texto", "text", "Texto na imagem", "text"), T("Áudio", "mic", "Enviar o microfone", 1), O("Sistema", "reset", "Restaurar padrões", "button")]
 
 def make():
-    fonte = ["-loop", "1", "-framerate", str(A.fps), "-i", A.imagem] if A.imagem else ["-f", "lavfi", "-i", f"testsrc2=size={A.size}:rate={A.fps}"]
+    fonte = ["-ss", "20", "-i", A.video, "-an", "-vf", f"scale={A.size.replace('x', ':')},fps={A.fps}"] if A.video else ["-loop", "1", "-framerate", str(A.fps), "-i", A.imagem] if A.imagem else ["-f", "lavfi", "-i", f"testsrc2=size={A.size}:rate={A.fps}"]
     enc = ["libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-x264-params", f"aud=1:keyint={A.fps*2}:bframes=0:repeat-headers=1:sliced-threads=0:rc-lookahead=0"] if A.codec == "h264" else \
           ["libx265", "-preset", "ultrafast", "-tune", "zerolatency", "-x265-params", f"aud=1:keyint={A.fps*2}:bframes=0:repeat-headers=1:log-level=error"]
     raw = subprocess.run(["ffmpeg", "-v", "error", *fonte, "-t", "4", "-pix_fmt", "yuv420p", "-b:v", "8M", "-c:v", *enc, "-f", A.codec, "-"], stdout=subprocess.PIPE, check=True).stdout

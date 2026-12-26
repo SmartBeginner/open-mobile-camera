@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -49,7 +50,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Topmost = _cfg.Topmost;
-        _phone = new PhoneClient(_cfg.Id);
+        _phone = new PhoneClient(_cfg.Id) { UseGpu = _cfg.Gpu };
         _phone.StateChanged += (s, t) => Dispatcher.BeginInvoke(() => OnState(s, t));
         _phone.Message += m => Dispatcher.BeginInvoke(() => OnMessage(m));
         _phone.Frame += OnFrame;
@@ -104,6 +105,9 @@ public partial class MainWindow : Window
     private async Task Scan()
     {
         if (_scanning || _closing) return;
+        // Com o celular já transmitindo, procurar outros é só para manter a lista: bem menos vezes.
+        if (_phone.State == LinkState.Streaming && Environment.TickCount64 - _lastScan < 15000) return;
+        _lastScan = Environment.TickCount64;
         _scanning = true;
         try
         {
@@ -199,6 +203,7 @@ public partial class MainWindow : Window
                 BuildTabs();
                 string g = first ? Str(_controls[0], "group") : _tab;
                 ShowTab(g);
+                if (first) ApplyLight();
                 break;
             case "val":
                 string k = Str(m, "k"), v = Str(m, "v");
@@ -226,16 +231,25 @@ public partial class MainWindow : Window
 
     // ---- Vídeo ----
 
+    private double _previewGap;             // intervalo mínimo entre quadros da prévia, em ms
+    private long _lastPreview, _lastScan;
+
     private void OnFrame()
     {
+        if (Stopwatch.GetElapsedTime(_lastPreview).TotalMilliseconds < _previewGap) return;
         if (Interlocked.Exchange(ref _framePending, 1) == 1) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
         {
             _framePending = 0;
+            _lastPreview = Stopwatch.GetTimestamp();
             if (WindowState == WindowState.Minimized || _closing || _phone.State != LinkState.Streaming) return;
             var (w, h) = _phone.Size();
             if (w == 0) return;
-            int step = Math.Max(1, (int)Math.Ceiling(Math.Max(w, h) / 1920.0));
+            // Só os pixels que cabem na tela: desenhar 1080p em uma janela pequena custa até 9 vezes mais.
+            var area = (FrameworkElement)Preview.Parent;
+            double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            double ratio = Math.Max(w / Math.Max(1, area.ActualWidth * dpi), h / Math.Max(1, area.ActualHeight * dpi));
+            int step = Math.Clamp((int)(_cfg.Light ? Math.Ceiling(ratio) : ratio + 0.4), Math.Max(1, (int)Math.Ceiling(Math.Max(w, h) / 1920.0)), 8);
             int pw = w / step, ph = h / step;
             if (_bmp == null || _bmp.PixelWidth != pw || _bmp.PixelHeight != ph)
             {
@@ -256,6 +270,8 @@ public partial class MainWindow : Window
         if (_phone.Output == OutputMode.Frozen) Native.cc_pub_touch();
         else if (_phone.Output == OutputMode.Paused) PublishCard(_pausedCard ??= Card("Vídeo pausado", "Volto já"));
         else if (!live) PublishCard(_standby ??= Card("OMC", "Aguardando o celular"));
+        else _card = null;
+        _previewGap = IsActive ? _cfg.Light ? 60 : 25 : _cfg.Light ? 150 : 60;
 
         long now = Environment.TickCount64;
         double dt = (now - _statTime) / 1000.0;
@@ -263,6 +279,7 @@ public partial class MainWindow : Window
         _statTime = now;
         if (_usbHint != null && !_usbBusy && UsbCam.Status() is { } usb) _usbHint.Text = usb;
         double fps = Interlocked.Exchange(ref _phone.DecodedFrames, 0) / dt;
+        WatchLoad(dt);
         double mbps = Interlocked.Exchange(ref _phone.ReceivedBytes, 0) * 8 / dt / 1e6;
         if (_phone.State != LinkState.Streaming)
         {
@@ -271,7 +288,7 @@ public partial class MainWindow : Window
         }
         var (w, h) = _phone.Size();
         if (w > 0 && live) _ = FollowSize(w, h);
-        string t = string.Create(CultureInfo.CurrentCulture, $"{w}×{h}   {fps:0} fps   {mbps:0.0} Mbps   decodificação {_phone.DecodeMs:0.0} ms");
+        string t = string.Create(CultureInfo.CurrentCulture, $"{w}×{h}   {fps:0} fps   {mbps:0.0} Mbps   decodificação {_phone.DecodeMs:0.0} ms{(_phone.OnGpu ? " (placa de vídeo)" : "")}");
         if (_stats is { } s)
         {
             if (s.TryGetProperty("drops", out var dr) && dr.GetInt32() > 0) t += "   rede lenta: quadros descartados";
@@ -281,8 +298,15 @@ public partial class MainWindow : Window
         StatsText.Text = t;
     }
 
-    private static unsafe void PublishCard(byte[] px)
+    private byte[]? _card;
+    private long _cardFrame;
+
+    /// <summary>A tela parada só é convertida uma vez; depois basta renová-la.</summary>
+    private unsafe void PublishCard(byte[] px)
     {
+        if (_card == px && _cardFrame == _phone.LastFrameTick) { Native.cc_pub_touch(); return; }
+        _card = px;
+        _cardFrame = _phone.LastFrameTick;
         fixed (byte* p = px) Native.cc_pub_bgra(p, 1280 * 4, 1280, 720);
     }
 
@@ -302,6 +326,45 @@ public partial class MainWindow : Window
         var px = new byte[1280 * 720 * 4];
         r.CopyPixels(px, 1280 * 4, 0);
         return px;
+    }
+
+    private TimeSpan _cpu;
+    private int _busy;
+    private bool _warned;
+
+    /// <summary>Se o OMC passar uns 10 segundos ocupando boa parte do PC, sugere o modo leve (uma vez).</summary>
+    private void WatchLoad(double dt)
+    {
+        using var p = Process.GetCurrentProcess();
+        TimeSpan t = p.TotalProcessorTime;
+        double load = (t - _cpu).TotalSeconds / dt / Environment.ProcessorCount;
+        _cpu = t;
+        if (_warned || _cfg.Light || _phone.State != LinkState.Streaming) return;
+        _busy = load > 0.35 || _phone.DecodeMs > 30 ? _busy + 1 : 0;
+        if (_busy < 10) return;
+        _warned = true;
+        Note("O vídeo está pesado para este PC. Ligue o Modo leve, na aba PC.");
+    }
+
+    /// <summary>Modo leve: pede 720p a 30 fps ao celular, uma vez por aparelho.</summary>
+    private void ApplyLight()
+    {
+        if (!_cfg.Light || _controls.Count == 0 || _cfg.LightDone.Contains(_cfg.LastDevice)) return;
+        bool changed = false;
+        if (Find("resolution") is { } res && _values["resolution"].Split('x') is [var rw, _] && Num(rw) > 1280
+            && res.GetProperty("options").EnumerateArray().Any(o => o[0].GetString() == "1280x720"))
+        {
+            SetValue("resolution", "1280x720", true);
+            changed = true;
+        }
+        if (_values.TryGetValue("fps", out string? f) && Num(f) > 30 && Find("fps") is { } fc && fc.GetProperty("options").EnumerateArray().Any(o => o[0].GetString() == "30"))
+        {
+            SetValue("fps", "30", true);
+            changed = true;
+        }
+        _cfg.LightDone.Add(_cfg.LastDevice);
+        _cfg.Save();
+        if (changed) Note("Modo leve: vídeo em 720p a 30 fps. Você pode mudar na aba Câmera.");
     }
 
     private void Preview_Wheel(object s, MouseWheelEventArgs e)
@@ -719,6 +782,19 @@ public partial class MainWindow : Window
         }));
 
         BuildUsbCam(r);
+
+        r.Add(Head("Desempenho"));
+        var lt = new CheckBox { Content = "Modo leve (para PCs mais antigos)", IsChecked = _cfg.Light, Margin = new Thickness(0, 6, 0, 0) };
+        lt.Checked += (_, _) => { _cfg.Light = true; _cfg.LightDone.Clear(); _cfg.Save(); ApplyLight(); };
+        lt.Unchecked += (_, _) => { _cfg.Light = false; _cfg.Save(); };
+        r.Add(lt);
+        r.Add(Hint("Usa 720p a 30 fps e uma prévia mais simples no PC."));
+        var gp = new CheckBox { Content = "Usar a placa de vídeo para decodificar", IsChecked = _cfg.Gpu, Margin = new Thickness(0, 6, 0, 0) };
+        void SetGpu(bool on) { _phone.UseGpu = _cfg.Gpu = on; _cfg.Save(); Task.Run(_phone.RestartDecoder); }
+        gp.Checked += (_, _) => SetGpu(true);
+        gp.Unchecked += (_, _) => SetGpu(false);
+        r.Add(gp);
+        r.Add(Hint("Alivia o processador. Desligue se a imagem aparecer com defeito."));
 
         r.Add(Head("Som do celular"));
         var au = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
